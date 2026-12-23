@@ -4,6 +4,8 @@ from typing import Any
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from catboost import CatBoostError
+from lightgbm.basic import LightGBMError
 from plotly.subplots import make_subplots
 from xgboost.core import XGBoostError
 from yfinance.exceptions import YFException
@@ -146,16 +148,20 @@ def _run_analysis(
         confidence_threshold=confidence_threshold,
     )
     individual_models = model_comparison[
-        model_comparison["Model"].isin(MODEL_NAMES[:3])
+        model_comparison["Model"].isin(MODEL_NAMES[:-1])
     ]
     up_votes = int((individual_models["Latest Signal"] == "UP").sum())
     down_votes = len(individual_models) - up_votes
-    if up_votes == len(MODEL_NAMES[:3]):
-        consensus = "3/3 models agree on UP"
-    elif down_votes == len(MODEL_NAMES[:3]):
-        consensus = "3/3 models agree on DOWN"
+    individual_model_count = len(MODEL_NAMES) - 1
+    if up_votes == individual_model_count:
+        consensus = f"{individual_model_count}/{individual_model_count} models agree on UP"
+    elif down_votes == individual_model_count:
+        consensus = f"{individual_model_count}/{individual_model_count} models agree on DOWN"
     else:
-        consensus = f"Split vote: {up_votes}/3 UP, {down_votes}/3 DOWN"
+        consensus = (
+            f"Split vote: {up_votes}/{individual_model_count} UP, "
+            f"{down_votes}/{individual_model_count} DOWN"
+        )
 
     direction = signal.get("signal")
     confidence = signal.get("confidence_pct")
@@ -294,6 +300,8 @@ def _scan_popular_stocks(
         except (
             YFException,
             XGBoostError,
+            LightGBMError,
+            CatBoostError,
             ValueError,
             TypeError,
             KeyError,
@@ -333,7 +341,7 @@ forecast_horizon = st.sidebar.selectbox(
 model_name = st.sidebar.selectbox(
     "Model Selector",
     MODEL_NAMES,
-    index=MODEL_NAMES.index("Ensemble (All 3)"),
+    index=MODEL_NAMES.index("Smart Ensemble"),
 )
 confidence_threshold = st.sidebar.slider(
     "Minimum probability to hold",
