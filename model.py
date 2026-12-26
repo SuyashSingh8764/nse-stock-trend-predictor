@@ -1,427 +1,395 @@
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
-from catboost import CatBoostClassifier
-from lightgbm import LGBMClassifier
-from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier, VotingClassifier
-from sklearn.linear_model import LogisticRegression
+import streamlit as st
+import yfinance as yf
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import accuracy_score, f1_score, precision_score
-from sklearn.model_selection import TimeSeriesSplit
-from sklearn.pipeline import Pipeline, make_pipeline
-from sklearn.preprocessing import StandardScaler
-from xgboost import XGBClassifier
 
-from data_loader import MODEL_FEATURES
+from data_loader import normalize_price_frame
 
 
-FEATURE_COLUMNS = [
-    feature
-    for feature in MODEL_FEATURES
-    if feature not in {"SMA_20", "SMA_50"}
-]
-REQUIRED_COLUMNS = FEATURE_COLUMNS + ["Daily Return", "Close", "Target"]
-TRANSACTION_COST = 0.001
-BASE_MODEL_NAMES = (
+DEFAULT_TICKERS = (
+    "RELIANCE.NS",
+    "TCS.NS",
+    "INFY.NS",
+    "HDFCBANK.NS",
+    "ICICIBANK.NS",
+)
+MODEL_NAMES = (
     "XGBoost",
     "Random Forest",
     "Logistic Regression",
     "LightGBM",
     "CatBoost",
     "Extra Trees",
+    "Smart Ensemble",
 )
-ENSEMBLE_NAME = "Smart Ensemble"
-MODEL_NAMES = BASE_MODEL_NAMES + (ENSEMBLE_NAME,)
+FEATURE_COLS = [
+    "ret_1",
+    "ret_5",
+    "ret_10",
+    "ret_20",
+    "sma_5_ratio",
+    "sma_20_ratio",
+    "sma_50_ratio",
+    "volatility_10",
+    "volatility_20",
+    "rsi_14",
+    "volume_ret_1",
+    "day_of_week",
+    "month",
+]
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+SENTIMENT_IMPACT_CAP_PCT = 2.0
+SENTIMENT_IMPACT_FRACTION = 0.2
+SIGNAL_THRESHOLD_PCT = 0.25
 
 
-def _make_base_model(model_name: str) -> Any:
-    if model_name == "XGBoost":
-        return XGBClassifier(
-            n_estimators=150,
-            max_depth=3,
-            learning_rate=0.03,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            random_state=42,
+def _normalize_ticker(ticker: str) -> str:
+    normalized = ticker.strip().upper()
+    if not normalized:
+        raise ValueError("ticker must not be empty.")
+    if not normalized.endswith(".NS") and not normalized.startswith("^"):
+        normalized = f"{normalized}.NS"
+    return normalized
+
+
+def safe_ticker(ticker: str) -> str:
+    """Return a filesystem-safe ticker name."""
+    safe_name = re.sub(r"[^A-Za-z0-9_]", "_", ticker.strip())
+    if not safe_name:
+        raise ValueError("ticker must contain at least one alphanumeric character.")
+    return safe_name
+
+
+def _normalize_price_history(df: pd.DataFrame) -> pd.DataFrame:
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        raise ValueError("No price history was returned.")
+    prices = df.copy()
+    prices.index = pd.to_datetime(prices.index, errors="coerce")
+    valid_dates = pd.notna(prices.index)
+    prices = prices.loc[valid_dates].sort_index(kind="stable")
+    prices = prices.loc[~prices.index.duplicated(keep="last")]
+    if "Close" not in prices.columns:
+        raise ValueError("Price history is missing a Close column.")
+    prices["Close"] = pd.to_numeric(prices["Close"], errors="coerce")
+    prices = prices.dropna(subset=["Close"])
+    if prices.empty or (prices["Close"] <= 0).any():
+        raise ValueError("Price history must contain positive closing prices.")
+    return prices
+
+
+def build_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Build price-only features using information available before each row."""
+    prices = _normalize_price_history(df)
+    close = prices["Close"]
+    daily_returns = close.pct_change(fill_method=None)
+    prior_close = close.shift(1)
+    features = pd.DataFrame(index=prices.index)
+
+    for window in (1, 5, 10, 20):
+        features[f"ret_{window}"] = close.pct_change(
+            periods=window, fill_method=None
+        ).shift(1)
+    for window in (5, 20, 50):
+        prior_average = close.rolling(window=window, min_periods=window).mean().shift(1)
+        features[f"sma_{window}_ratio"] = prior_close / prior_average
+    for window in (10, 20):
+        features[f"volatility_{window}"] = daily_returns.rolling(
+            window=window, min_periods=window
+        ).std().shift(1)
+
+    daily_change = close.diff()
+    average_gain = daily_change.clip(lower=0).rolling(14, min_periods=14).mean().shift(1)
+    average_loss = -daily_change.clip(upper=0).rolling(14, min_periods=14).mean().shift(1)
+    relative_strength = average_gain / average_loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + relative_strength)
+    rsi = rsi.mask((average_loss == 0) & (average_gain > 0), 100)
+    rsi = rsi.mask((average_loss == 0) & (average_gain == 0), 50)
+    features["rsi_14"] = rsi
+
+    if "Volume" in prices.columns:
+        volume = pd.to_numeric(prices["Volume"], errors="coerce")
+        features["volume_ret_1"] = (
+            volume.pct_change(fill_method=None)
+            .shift(1)
+            .replace([np.inf, -np.inf], np.nan)
         )
-    if model_name == "Random Forest":
-        return RandomForestClassifier(
-            n_estimators=150,
-            max_depth=5,
-            random_state=42,
-        )
-    if model_name == "Logistic Regression":
-        return make_pipeline(
-            StandardScaler(),
-            LogisticRegression(max_iter=1000),
-        )
-    if model_name == "LightGBM":
-        return LGBMClassifier(
-            n_estimators=150,
-            max_depth=2,
-            num_leaves=4,
-            learning_rate=0.02,
-            min_child_samples=30,
-            subsample=0.8,
-            colsample_bytree=0.7,
-            reg_lambda=5.0,
-            random_state=42,
-            verbose=-1,
-        )
-    if model_name == "CatBoost":
-        return CatBoostClassifier(
-            iterations=200,
-            depth=3,
-            learning_rate=0.02,
-            l2_leaf_reg=10,
-            random_seed=42,
-            verbose=0,
-            allow_writing_files=False,
-        )
-    if model_name == "Extra Trees":
-        return ExtraTreesClassifier(
-            n_estimators=200,
-            max_depth=4,
-            min_samples_leaf=20,
-            random_state=42,
-        )
-    raise ValueError(f"Unknown base model: {model_name}")
-
-
-def _feature_importance_vector(model: Any) -> np.ndarray:
-    if isinstance(model, Pipeline):
-        classifier = model.named_steps["logisticregression"]
-        if not isinstance(classifier, LogisticRegression):
-            raise RuntimeError("The fitted Logistic Regression model is invalid.")
-        return np.abs(np.asarray(classifier.coef_[0], dtype=float))
-    return np.asarray(model.feature_importances_, dtype=float)
-
-
-def _normalized_importance(model: Any) -> np.ndarray:
-    importance = _feature_importance_vector(model)
-    total = float(importance.sum())
-    return importance / total if total else importance
-
-
-def _ensemble_feature_importances(
-    model: VotingClassifier,
-    weights: List[float],
-) -> np.ndarray:
-    normalized_vectors = [
-        _normalized_importance(estimator) for estimator in model.estimators_
-    ]
-    return np.average(
-        np.stack(normalized_vectors),
-        axis=0,
-        weights=np.asarray(weights, dtype=float),
-    )
-
-
-def _select_ensemble_weights(
-    validation_scores: Dict[str, float],
-) -> Tuple[List[str], List[float]]:
-    selected_names = sorted(
-        validation_scores,
-        key=lambda model_name: validation_scores[model_name],
-        reverse=True,
-    )[:3]
-    return selected_names, [1.0] * len(selected_names)
-
-
-def _ensemble_predict_proba(
-    models: Dict[str, Any],
-    features: pd.DataFrame,
-    validation_scores: Dict[str, float],
-) -> np.ndarray:
-    if validation_scores:
-        selected_names, weights = _select_ensemble_weights(validation_scores)
     else:
-        selected_names = list(models)
-        weights = [1.0] * len(selected_names)
-    probabilities = np.stack(
-        [
-            models[name].predict_proba(features)[:, 1]
-            for name in selected_names
-        ]
-    )
-    return np.average(probabilities, axis=0, weights=weights)
+        features["volume_ret_1"] = 0.0
+
+    price_dates = pd.DatetimeIndex(prices.index)
+    features["day_of_week"] = price_dates.dayofweek
+    features["month"] = price_dates.month
+    return features.loc[:, FEATURE_COLS]
 
 
-def _walk_forward_scores(
-    X_train: pd.DataFrame,
-    y_train: pd.Series,
-    horizon: int,
-) -> Dict[str, float]:
-    """Score base models and a past-fold-selected top-three ensemble."""
-    splitter = TimeSeriesSplit(n_splits=5)
-    base_fold_scores: Dict[str, List[float]] = {
-        model_name: [] for model_name in BASE_MODEL_NAMES
+def _forecast_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict[str, float]:
+    mae = float(np.mean(np.abs(actual - predicted)))
+    mape = float(np.mean(np.abs((actual - predicted) / actual)) * 100)
+    return {
+        "MAE": mae,
+        "MAPE": mape,
+        "Accuracy (100 - MAPE)": 100.0 - mape,
     }
-    ensemble_fold_scores: List[float] = []
-    for raw_train_indices, validation_indices in splitter.split(X_train):
-        train_indices = raw_train_indices[:-horizon]
-        fold_X_train = X_train.iloc[train_indices]
-        fold_y_train = y_train.iloc[train_indices]
-        fold_X_validation = X_train.iloc[validation_indices]
-        fold_y_validation = y_train.iloc[validation_indices]
-        if len(fold_y_train) < 2 or fold_y_train.nunique() < 2:
-            raise ValueError(
-                "Each purged walk-forward training fold must contain both Target "
-                "classes."
-            )
 
-        prior_fold_scores = {
-            model_name: float(np.mean(scores))
-            for model_name, scores in base_fold_scores.items()
-            if scores
+
+def train_stock_model(
+    ticker: str, period: str = "10y", horizon_days: int = 5
+) -> dict[str, Any]:
+    """Train a price-return regressor, evaluate it chronologically, and save it."""
+    if (
+        not isinstance(horizon_days, int)
+        or isinstance(horizon_days, bool)
+        or horizon_days < 1
+    ):
+        raise ValueError("horizon_days must be a positive integer.")
+    if not period.strip():
+        raise ValueError("period must not be empty.")
+
+    normalized_ticker = _normalize_ticker(ticker)
+    downloaded = yf.download(
+        normalized_ticker,
+        period=period,
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+        threads=True,
+        multi_level_index=False,
+    )
+    prices = _normalize_price_history(
+        normalize_price_frame(downloaded, normalized_ticker)
+    )
+    features = build_features(prices)
+    close = prices["Close"]
+    target = close.shift(-horizon_days) / close - 1.0
+    dataset = features.join(target.rename("target_return")).dropna()
+    if dataset.empty:
+        raise ValueError(f"Not enough price history to train {normalized_ticker}.")
+
+    split_index = int(len(dataset) * 0.85)
+    train_end = split_index - horizon_days
+    if train_end < 2 or split_index >= len(dataset):
+        raise ValueError(
+            f"Not enough rows for the chronological holdout for {normalized_ticker}."
+        )
+    train_data = dataset.iloc[:train_end]
+    test_data = dataset.iloc[split_index:]
+    model = RandomForestRegressor(
+        n_estimators=100,
+        max_depth=8,
+        min_samples_leaf=5,
+        random_state=42,
+        n_jobs=-1,
+    )
+    model.fit(train_data[FEATURE_COLS], train_data["target_return"])
+
+    test_close = close.loc[test_data.index].to_numpy(dtype=float)
+    actual_future_prices = test_close * (1 + test_data["target_return"].to_numpy())
+    predicted_returns = model.predict(test_data[FEATURE_COLS])
+    predicted_prices = test_close * (1 + predicted_returns)
+    naive_prices = test_close
+    actual_directions = test_data["target_return"].to_numpy() > 0
+    predicted_directions = predicted_returns > 0
+    test_features = test_data[FEATURE_COLS].to_numpy()
+    tree_predictions = np.stack(
+        [estimator.predict(test_features) for estimator in model.estimators_]
+    )
+    probability_up = np.mean(tree_predictions > 0, axis=0)
+    metrics = _forecast_metrics(actual_future_prices, predicted_prices)
+    baseline_metrics = _forecast_metrics(actual_future_prices, naive_prices)
+    metrics.update(
+        {
+            f"Naive Persistence {name}": value
+            for name, value in baseline_metrics.items()
         }
-        fitted_models: Dict[str, Any] = {}
-        fold_probabilities: Dict[str, np.ndarray] = {}
-        for model_name in BASE_MODEL_NAMES:
-            model = _make_base_model(model_name)
-            model.fit(fold_X_train, fold_y_train)
-            fitted_models[model_name] = model
-            fold_probabilities[model_name] = model.predict_proba(
-                fold_X_validation
-            )[:, 1]
-            predictions = (fold_probabilities[model_name] >= 0.5).astype(int)
-            base_fold_scores[model_name].append(
-                float(accuracy_score(fold_y_validation, predictions))
-            )
+    )
+    metrics.update(
+        {
+            "Accuracy": float(accuracy_score(actual_directions, predicted_directions)),
+            "Precision": float(
+                precision_score(actual_directions, predicted_directions, zero_division=0)
+            ),
+            "F1 Score": float(
+                f1_score(actual_directions, predicted_directions, zero_division=0)
+            ),
+            "Always Up Accuracy": float(np.mean(actual_directions)),
+            "Naive Persistence Direction Accuracy": float(
+                accuracy_score(actual_directions, np.zeros_like(actual_directions))
+            ),
+        }
+    )
+    holdout_predictions = pd.DataFrame(
+        {
+            "Predicted_Return": predicted_returns,
+            "Probability_Up": probability_up,
+            "Daily Return": close.pct_change(fill_method=None)
+            .shift(-1)
+            .reindex(test_data.index),
+        },
+        index=test_data.index,
+    )
 
-        ensemble_probability = _ensemble_predict_proba(
-            fitted_models,
-            fold_X_validation,
-            prior_fold_scores,
-        )
-        ensemble_fold_scores.append(
-            float(
-                accuracy_score(
-                    fold_y_validation,
-                    (ensemble_probability >= 0.5).astype(int),
-                )
-            )
-        )
+    trained_at = datetime.now(timezone.utc).date().isoformat()
+    last_price_date = prices.index[-1].date().isoformat()
+    bundle = {
+        "ticker": normalized_ticker,
+        "model": model,
+        "features": FEATURE_COLS.copy(),
+        "horizon_days": horizon_days,
+        "metrics": metrics,
+        "trained_at": trained_at,
+        "last_price_date": last_price_date,
+        "holdout_predictions": holdout_predictions,
+    }
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    model_path = MODEL_DIR / f"{safe_ticker(normalized_ticker)}.joblib"
+    temporary_file = tempfile.NamedTemporaryFile(
+        dir=MODEL_DIR,
+        prefix=f".{model_path.stem}_",
+        suffix=".tmp",
+        delete=False,
+    )
+    temporary_path = Path(temporary_file.name)
+    temporary_file.close()
+    try:
+        joblib.dump(bundle, temporary_path)
+        os.replace(temporary_path, model_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
     return {
-        **{
-            model_name: float(np.mean(scores))
-            for model_name, scores in base_fold_scores.items()
-        },
-        ENSEMBLE_NAME: float(np.mean(ensemble_fold_scores)),
+        "ticker": normalized_ticker,
+        "features": FEATURE_COLS.copy(),
+        "horizon_days": horizon_days,
+        "metrics": metrics,
+        "trained_at": trained_at,
+        "last_price_date": last_price_date,
+        "model_path": str(model_path),
     }
 
 
-def _train_and_backtest(
-    df: pd.DataFrame,
-    initial_capital: float = 10000.0,
-    model_name: str = "XGBoost",
-    confidence_threshold: float = 0.55,
-    validation_scores: Optional[Dict[str, float]] = None,
-) -> Tuple[Dict[str, float], pd.DataFrame, Dict[str, Union[str, float]], pd.Series]:
-    """Train chronologically, evaluate, and backtest thresholded directional signals."""
-    if not math.isfinite(initial_capital) or initial_capital <= 0:
-        raise ValueError("initial_capital must be a finite positive number.")
-    if model_name not in MODEL_NAMES:
-        raise ValueError(f"model_name must be one of {MODEL_NAMES}.")
-    if not math.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
-        raise ValueError("confidence_threshold must be between 0 and 1.")
+@st.cache_resource
+def load_trained_model(ticker: str) -> dict[str, Any] | None:
+    """Load a saved model bundle once per ticker, or return None if it is absent."""
+    normalized_ticker = _normalize_ticker(ticker)
+    model_path = MODEL_DIR / f"{safe_ticker(normalized_ticker)}.joblib"
+    if not model_path.is_file():
+        return None
+    bundle = joblib.load(model_path)
+    if not isinstance(bundle, dict) or bundle.get("ticker") != normalized_ticker:
+        raise ValueError(f"Saved model bundle is invalid for {normalized_ticker}.")
+    return bundle
 
-    horizon = df.attrs.get("horizon", 1)
-    if not isinstance(horizon, int) or isinstance(horizon, bool) or horizon < 1:
-        raise ValueError("DataFrame horizon metadata must be a positive integer.")
 
-    missing_columns = [column for column in REQUIRED_COLUMNS if column not in df.columns]
-    if missing_columns:
-        raise ValueError(f"DataFrame is missing required columns: {missing_columns}")
+def predict_with_overlay(
+    bundle: dict[str, Any],
+    recent_df: pd.DataFrame,
+    news_summary: dict[str, Any],
+    horizon_days: int | None = None,
+) -> dict[str, float | int | str]:
+    """Forecast the requested horizon and apply a bounded, non-reversing news tilt."""
+    model = bundle.get("model")
+    feature_names = bundle.get("features")
+    if model is None or not isinstance(feature_names, list):
+        raise ValueError("The trained model bundle is missing its model or features.")
+    if feature_names != FEATURE_COLS:
+        raise ValueError("The saved model features do not match the current pipeline.")
 
-    data = df.loc[:, REQUIRED_COLUMNS].sort_index(kind="stable")
-    feature_data = data.dropna(subset=FEATURE_COLUMNS + ["Daily Return", "Close"])
-    labeled_data = feature_data.dropna(subset=["Target"]).copy()
-    labeled_data.attrs["horizon"] = horizon
-    if feature_data.empty or labeled_data.empty:
-        raise ValueError("DataFrame has no complete rows for training.")
+    model_horizon = bundle.get("horizon_days")
+    if (
+        not isinstance(model_horizon, int)
+        or isinstance(model_horizon, bool)
+        or model_horizon < 1
+    ):
+        raise ValueError("The saved model bundle has an invalid forecast horizon.")
+    requested_horizon = model_horizon if horizon_days is None else horizon_days
+    if (
+        not isinstance(requested_horizon, int)
+        or isinstance(requested_horizon, bool)
+        or requested_horizon < 1
+    ):
+        raise ValueError("horizon_days must be a positive integer.")
 
-    if not labeled_data["Target"].isin([0, 1]).all():
-        raise ValueError("Target must contain only binary values 0 and 1.")
-
-    split_index = int(len(labeled_data) * 0.8)
-    train_end = split_index - horizon
-    if train_end < 2 or split_index >= len(labeled_data):
+    feature_df = build_features(recent_df)
+    feature_rows_before_dropna = len(feature_df)
+    features = feature_df.dropna(subset=feature_names)
+    feature_rows_after_dropna = len(features)
+    if features.empty:
+        ticker = str(bundle.get("ticker", "the selected stock"))
         raise ValueError(
-            "Not enough complete rows for the chronological split and horizon purge."
+            f"Not enough recent price history to calculate model features for {ticker}: "
+            f"{feature_rows_before_dropna} row(s) before dropna(), "
+            f"{feature_rows_after_dropna} row(s) after dropna(). "
+            "Fetch at least 6 months of daily prices."
         )
-
-    features = feature_data.loc[:, FEATURE_COLUMNS]
-    labeled_features = labeled_data.loc[:, FEATURE_COLUMNS]
-    target = labeled_data["Target"].astype(int)
-    X_train = labeled_features.iloc[:train_end]
-    y_train = target.iloc[:train_end]
-    X_test = labeled_features.iloc[split_index:]
-    y_test = target.iloc[split_index:]
-
-    if y_train.nunique() < 2:
-        raise ValueError("The training period must contain both Target classes.")
-
-    if model_name == ENSEMBLE_NAME:
-        if validation_scores is None:
-            validation_scores = _walk_forward_scores(X_train, y_train, horizon)
-        selected_names, weights = _select_ensemble_weights(
-            {
-                name: validation_scores[name]
-                for name in BASE_MODEL_NAMES
-            }
-        )
-        model = VotingClassifier(
-            estimators=[
-                (name.lower().replace(" ", "_"), _make_base_model(name))
-                for name in selected_names
-            ],
-            voting="soft",
-            weights=weights,
-        )
-        model.fit(X_train, y_train)
-        importance_values = _ensemble_feature_importances(model, weights)
-    else:
-        model = _make_base_model(model_name)
-        model.fit(X_train, y_train)
-        importance_values = _feature_importance_vector(model)
-
-    predictions = np.asarray(model.predict(X_test), dtype=int)
-    class_one_index = int(np.flatnonzero(model.classes_ == 1)[0])
-    test_probabilities = model.predict_proba(X_test)[:, class_one_index]
-    metrics = {
-        "Accuracy": float(accuracy_score(y_test, predictions)),
-        "Precision": float(precision_score(y_test, predictions, zero_division=0)),
-        "F1 Score": float(f1_score(y_test, predictions, zero_division=0)),
-        "Always Up Accuracy": float((y_test == 1).mean()),
-    }
-
-    previous_probability = model.predict_proba(
-        labeled_features.iloc[[split_index - 1]]
-    )[0, class_one_index]
-    position_probabilities = np.concatenate(
-        ([previous_probability], test_probabilities[:-1])
+    latest_features = features.loc[:, feature_names].iloc[[-1]]
+    model_predicted_return = float(
+        np.asarray(model.predict(latest_features)).reshape(-1)[0]
     )
-    test_positions = (position_probabilities >= confidence_threshold).astype(int)
-    backtest = labeled_data.iloc[split_index:].copy()
-    backtest["Prediction"] = predictions
-    backtest["Probability_Up"] = test_probabilities
-    backtest["Position"] = test_positions
-
-    daily_returns = backtest["Daily Return"]
-    previous_positions = np.r_[0, test_positions[:-1]]
-    turnover = np.abs(test_positions - previous_positions)
-    strategy_returns = (1 + daily_returns.to_numpy() * test_positions) * (
-        1 - TRANSACTION_COST * turnover
-    )
-    backtest["Strategy_Value"] = (
-        initial_capital * pd.Series(strategy_returns, index=backtest.index).cumprod()
-    )
-    backtest["BuyHold_Value"] = (
-        initial_capital
-        * (1 - TRANSACTION_COST)
-        * (1 + daily_returns).cumprod()
-    )
-
-    probabilities = model.predict_proba(features.iloc[[-1]])[0]
-    predicted_class_index = int(probabilities.argmax())
-    predicted_class = int(model.classes_[predicted_class_index])
-    signal = {
-        "signal": "UP" if predicted_class == 1 else "DOWN",
-        "confidence_pct": round(float(probabilities[predicted_class_index]) * 100, 2),
-    }
-
-    feature_importances = pd.Series(
-        importance_values, index=FEATURE_COLUMNS, name="Importance"
-    ).sort_values(ascending=False)
-
-    return metrics, backtest, signal, feature_importances
-
-
-def train_and_backtest(
-    df: pd.DataFrame,
-    initial_capital: float = 10000.0,
-    model_name: str = "XGBoost",
-    confidence_threshold: float = 0.55,
-) -> Tuple[Dict[str, float], pd.DataFrame, Dict[str, Union[str, float]], pd.Series]:
-    """Train chronologically, evaluate, and backtest thresholded directional signals."""
-    return _train_and_backtest(
-        df,
-        initial_capital=initial_capital,
-        model_name=model_name,
-        confidence_threshold=confidence_threshold,
-    )
-
-
-def compare_all_models(
-    df: pd.DataFrame,
-    confidence_threshold: float = 0.55,
-) -> pd.DataFrame:
-    """Compare every base model and the top-three Smart Ensemble."""
-    if not math.isfinite(confidence_threshold) or not 0 <= confidence_threshold <= 1:
-        raise ValueError("confidence_threshold must be between 0 and 1.")
-    horizon = df.attrs.get("horizon", 1)
-    if not isinstance(horizon, int) or isinstance(horizon, bool) or horizon < 1:
-        raise ValueError("DataFrame horizon metadata must be a positive integer.")
-    missing_columns = [column for column in REQUIRED_COLUMNS if column not in df.columns]
-    if missing_columns:
-        raise ValueError(f"DataFrame is missing required columns: {missing_columns}")
-
-    data = df.loc[:, REQUIRED_COLUMNS].sort_index(kind="stable")
-    feature_data = data.dropna(subset=FEATURE_COLUMNS + ["Daily Return", "Close"])
-    labeled_data = feature_data.dropna(subset=["Target"])
-    if not labeled_data["Target"].isin([0, 1]).all():
-        raise ValueError("Target must contain only binary values 0 and 1.")
-    split_index = int(len(labeled_data) * 0.8)
-    train_end = split_index - horizon
-    if train_end < 2 or split_index >= len(labeled_data):
-        raise ValueError(
-            "Not enough complete rows for the chronological split and horizon purge."
+    if not math.isfinite(model_predicted_return) or model_predicted_return <= -1:
+        raise ValueError("The model returned an invalid relative price change.")
+    predicted_return = float(
+        np.expm1(
+            np.log1p(model_predicted_return)
+            * requested_horizon
+            / model_horizon
         )
-    X_train = labeled_data.iloc[:train_end].loc[:, FEATURE_COLUMNS]
-    y_train = labeled_data.iloc[:train_end]["Target"].astype(int)
-    if y_train.nunique() < 2:
-        raise ValueError("The training period must contain both Target classes.")
-    validation_scores = _walk_forward_scores(X_train, y_train, horizon)
+    )
+    if not math.isfinite(predicted_return) or predicted_return <= -1:
+        raise ValueError("The horizon-adjusted forecast is invalid.")
 
-    rows = []
-    for model_name in MODEL_NAMES:
-        metrics, _, signal, _ = _train_and_backtest(
-            df,
-            model_name=model_name,
-            confidence_threshold=confidence_threshold,
-            validation_scores=validation_scores,
-        )
-        holdout_accuracy_pct = metrics["Accuracy"] * 100
-        baseline_pct = metrics["Always Up Accuracy"] * 100
-        confidence_pct = float(signal["confidence_pct"])
-        probability_up_pct = (
-            confidence_pct if signal["signal"] == "UP" else 100 - confidence_pct
-        )
-        rows.append(
-            {
-                "Model": model_name,
-                "Walk-Forward Avg (%)": round(
-                    validation_scores[model_name] * 100, 1
-                ),
-                "Holdout Accuracy (%)": round(holdout_accuracy_pct, 1),
-                "Edge vs Baseline (%)": round(
-                    holdout_accuracy_pct - baseline_pct, 1
-                ),
-                "Latest Signal": signal["signal"],
-                "Prob UP (%)": round(probability_up_pct, 1),
-            }
-        )
-    return pd.DataFrame(
-        rows,
-        columns=[
-            "Model",
-            "Walk-Forward Avg (%)",
-            "Holdout Accuracy (%)",
-            "Edge vs Baseline (%)",
-            "Latest Signal",
-            "Prob UP (%)",
+    prices = _normalize_price_history(recent_df)
+    current_price = float(prices["Close"].iloc[-1])
+    ml_pct_change = predicted_return * 100
+    sentiment_score = float(news_summary.get("avg_score", 0.0))
+    if not math.isfinite(sentiment_score):
+        raise ValueError("The news sentiment score must be finite.")
+    sentiment_score = min(1.0, max(-1.0, sentiment_score))
+    impact_limit = min(
+        SENTIMENT_IMPACT_CAP_PCT,
+        abs(ml_pct_change) * SENTIMENT_IMPACT_FRACTION,
+    )
+    sentiment_impact = sentiment_score * impact_limit
+    adjusted_pct_change = ml_pct_change + sentiment_impact
+    tree_predictions = np.asarray(
+        [
+            float(estimator.predict(latest_features.to_numpy())[0])
+            for estimator in getattr(model, "estimators_", [])
         ],
+        dtype=float,
     )
+    probability_up = float(np.mean(tree_predictions > 0)) if tree_predictions.size else 0.5
+    if adjusted_pct_change > SIGNAL_THRESHOLD_PCT:
+        signal = "BULLISH"
+    elif adjusted_pct_change < -SIGNAL_THRESHOLD_PCT:
+        signal = "BEARISH"
+    else:
+        signal = "NEUTRAL / HOLD"
+
+    return {
+        "ml_predicted_price": current_price * (1 + predicted_return),
+        "ml_pct_change": ml_pct_change,
+        "adjusted_pct_change": adjusted_pct_change,
+        "sentiment_impact": sentiment_impact,
+        "adjusted_predicted_price": current_price * (1 + adjusted_pct_change / 100),
+        "signal": signal,
+        "model_horizon_days": model_horizon,
+        "forecast_horizon_days": requested_horizon,
+        "direction": "UP" if adjusted_pct_change >= 0 else "DOWN",
+        "confidence_pct": (
+            probability_up * 100
+            if adjusted_pct_change >= 0
+            else (1 - probability_up) * 100
+        ),
+    }

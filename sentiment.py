@@ -1,6 +1,4 @@
 import logging
-import threading
-import time
 import urllib3.util.connection as urllib3_cn
 
 urllib3_cn.HAS_IPV6 = False
@@ -16,6 +14,7 @@ import feedparser
 import nltk
 import pandas as pd
 import requests
+import streamlit as st
 from nltk.sentiment.vader import SentimentIntensityAnalyzer
 import yfinance as yf
 from yfinance.exceptions import YFException
@@ -24,14 +23,10 @@ from yfinance.exceptions import YFException
 LOGGER = logging.getLogger(__name__)
 NEWS_COLUMNS = ["Published", "Headline", "Score", "Sentiment", "Link"]
 GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search"
-NEWS_CACHE_TTL_SECONDS = 30 * 60
-NEWS_CACHE_MAX_ITEMS = 128
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-_NEWS_CACHE: dict[tuple[str, int], tuple[float, str, pd.DataFrame, float]] = {}
-_NEWS_CACHE_LOCK = threading.Lock()
 
 
 def _empty_news_frame() -> pd.DataFrame:
@@ -106,38 +101,6 @@ def _summarize_news(news_df: pd.DataFrame) -> tuple[float, str, pd.DataFrame]:
     return average_score, _sentiment_label(average_score), news_df
 
 
-def _get_cached_news(
-    key: tuple[str, int], now: float
-) -> tuple[float, str, pd.DataFrame] | None:
-    with _NEWS_CACHE_LOCK:
-        expired_keys = [
-            cached_key
-            for cached_key, cached_value in _NEWS_CACHE.items()
-            if now - cached_value[3] >= NEWS_CACHE_TTL_SECONDS
-        ]
-        for cached_key in expired_keys:
-            del _NEWS_CACHE[cached_key]
-
-        cached = _NEWS_CACHE.get(key)
-        if cached is None:
-            return None
-        score, label, news_df, _ = cached
-        return score, label, news_df.copy(deep=True)
-
-
-def _cache_news(
-    key: tuple[str, int],
-    result: tuple[float, str, pd.DataFrame],
-    now: float,
-) -> None:
-    with _NEWS_CACHE_LOCK:
-        if key not in _NEWS_CACHE and len(_NEWS_CACHE) >= NEWS_CACHE_MAX_ITEMS:
-            oldest_key = min(_NEWS_CACHE, key=lambda item: _NEWS_CACHE[item][3])
-            del _NEWS_CACHE[oldest_key]
-        score, label, news_df = result
-        _NEWS_CACHE[key] = (score, label, news_df.copy(deep=True), now)
-
-
 @lru_cache(maxsize=1)
 def _get_analyzer() -> SentimentIntensityAnalyzer:
     try:
@@ -156,6 +119,7 @@ def _get_analyzer() -> SentimentIntensityAnalyzer:
         raise RuntimeError("Could not load the NLTK VADER lexicon.") from error
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
 def fetch_news_sentiment(
     ticker: str, max_items: int = 10
 ) -> tuple[float, str, pd.DataFrame]:
@@ -164,10 +128,6 @@ def fetch_news_sentiment(
         return 0.0, "Neutral", _empty_news_frame()
 
     normalized_ticker = ticker.strip().upper()
-    cache_key = (normalized_ticker, max_items)
-    cached_result = _get_cached_news(cache_key, time.monotonic())
-    if cached_result is not None:
-        return cached_result
 
     if normalized_ticker in {"^NSEI", "NSEI"}:
         query = "Nifty 50 NSE"
@@ -191,9 +151,7 @@ def fetch_news_sentiment(
         feed = feedparser.parse(response.text)
         rss_news = _make_news_frame(feed.entries, max_items)
         if not rss_news.empty:
-            result = _summarize_news(rss_news)
-            _cache_news(cache_key, result, time.monotonic())
-            return result
+            return _summarize_news(rss_news)
         rss_error = "Google News RSS returned no headlines."
     except (requests.RequestException, AttributeError, TypeError, ValueError) as error:
         rss_error = str(error)
@@ -207,9 +165,7 @@ def fetch_news_sentiment(
             yahoo_news = _empty_news_frame()
         if not yahoo_news.empty:
             yahoo_news.attrs["source"] = "Yahoo Finance"
-            result = _summarize_news(yahoo_news)
-            _cache_news(cache_key, result, time.monotonic())
-            return result
+            return _summarize_news(yahoo_news)
         fallback_error = "Yahoo Finance returned no headlines."
     except (
         HTTPException,
@@ -226,6 +182,4 @@ def fetch_news_sentiment(
     news_df = _empty_news_frame()
     if rss_error:
         news_df.attrs["error"] = f"{rss_error} {fallback_error}"
-    result = (0.0, "Neutral", news_df)
-    _cache_news(cache_key, result, time.monotonic())
-    return result
+    return 0.0, "Neutral", news_df

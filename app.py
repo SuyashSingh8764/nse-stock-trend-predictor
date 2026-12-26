@@ -1,19 +1,27 @@
 import math
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from catboost import CatBoostError
-from lightgbm.basic import LightGBMError
 from plotly.subplots import make_subplots
-from xgboost.core import XGBoostError
 from yfinance.exceptions import YFException
 
-from data_loader import fetch_nse_data
+from data_loader import fetch_recent_prices, normalize_price_frame
 from insights import generate_ai_insights
-from model import MODEL_NAMES, compare_all_models, train_and_backtest
-from sentiment import fetch_news_sentiment
+from model import (
+    DEFAULT_TICKERS,
+    FEATURE_COLS,
+    MODEL_NAMES,
+    load_trained_model,
+    predict_with_overlay,
+    safe_ticker,
+    train_stock_model,
+)
+from news_sentiment import fetch_stock_news
 
 
 st.set_page_config(
@@ -46,27 +54,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-TICKERS = [
-    "RELIANCE.NS",
-    "TCS.NS",
-    "INFY.NS",
-    "HDFCBANK.NS",
-    "ICICIBANK.NS",
-    "^NSEI",
-]
-
-PRICE_COLUMNS = {
-    "Open",
-    "High",
-    "Low",
-    "Close",
-    "Volatility",
-    "SMA_20",
-    "SMA_50",
-    "RSI",
-    "Rel_Strength",
-}
-
+TICKERS = [*DEFAULT_TICKERS, "^NSEI"]
 
 def _price_projection(
     df: pd.DataFrame, horizon: int, direction: str
@@ -105,6 +93,68 @@ def _price_projection(
     )
 
 
+def _timed_call(function: Any, *args: Any, **kwargs: Any) -> tuple[Any, float]:
+    started = time.perf_counter()
+    result = function(*args, **kwargs)
+    return result, time.perf_counter() - started
+
+
+def _add_technical_indicators(prices: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    data = normalize_price_frame(prices, ticker)
+    required = {"Open", "High", "Low", "Close"}
+    missing = required.difference(data.columns)
+    if missing:
+        raise ValueError(f"Downloaded data is missing columns: {', '.join(sorted(missing))}")
+    data = data.sort_index().dropna(subset=list(required)).copy()
+    close = data["Close"].astype(float)
+    daily_return = close.pct_change(fill_method=None)
+    data["Daily Return"] = daily_return
+    data["Return"] = daily_return
+    data["SMA_20"] = close.rolling(window=20).mean()
+    data["SMA_50"] = close.rolling(window=50).mean()
+    data["Volatility"] = daily_return.rolling(window=10).std()
+    change = close.diff()
+    average_gain = change.clip(lower=0).rolling(window=14).mean()
+    average_loss = -change.clip(upper=0).rolling(window=14).mean()
+    relative_strength = average_gain / average_loss.replace(0, np.nan)
+    data["RSI"] = 100 - 100 / (1 + relative_strength)
+    data.loc[(average_loss == 0) & (average_gain > 0), "RSI"] = 100
+    data.loc[(average_loss == 0) & (average_gain == 0), "RSI"] = 50
+    data["Rel_Strength"] = np.nan
+    return data.dropna(subset=["SMA_20", "SMA_50", "Volatility", "RSI"])
+
+
+def _build_backtest(
+    bundle: dict[str, Any],
+    initial_capital: float,
+    confidence_threshold: float,
+) -> pd.DataFrame:
+    predictions = bundle.get("holdout_predictions")
+    columns = ["Strategy_Value", "BuyHold_Value"]
+    if not isinstance(predictions, pd.DataFrame) or predictions.empty:
+        return pd.DataFrame(columns=columns)
+    required = {"Probability_Up", "Daily Return"}
+    if not required.issubset(predictions.columns):
+        return pd.DataFrame(columns=columns)
+
+    test_data = predictions.dropna(subset=list(required)).copy()
+    if test_data.empty:
+        return pd.DataFrame(columns=columns)
+    positions = (test_data["Probability_Up"] >= confidence_threshold).astype(float)
+    turnover = positions.diff().abs()
+    if not turnover.empty:
+        turnover.iloc[0] = positions.iloc[0]
+    strategy_returns = (
+        (1 + test_data["Daily Return"] * positions) * (1 - 0.001 * turnover) - 1
+    )
+    result = pd.DataFrame(index=test_data.index)
+    result["Strategy_Value"] = initial_capital * (1 + strategy_returns).cumprod()
+    result["BuyHold_Value"] = (
+        initial_capital * (1 + test_data["Daily Return"]).cumprod()
+    )
+    return result
+
+
 def _run_analysis(
     ticker: str,
     period: str,
@@ -113,65 +163,102 @@ def _run_analysis(
     confidence_threshold: float,
     model_name: str,
 ) -> dict[str, Any]:
-    sentiment_error = None
-    try:
-        sentiment_score, sentiment_label, news_data = fetch_news_sentiment(ticker)
-    except RuntimeError as error:
-        sentiment_score = None
-        sentiment_label = "Unavailable"
-        news_data = pd.DataFrame(
-            columns=["Published", "Headline", "Score", "Sentiment", "Link"]
+    del model_name
+    bundle = load_trained_model(ticker)
+    if bundle is None:
+        raise FileNotFoundError(
+            "Pre-trained model not found. Click 'Update / Retrain Model' in Model Maintenance."
         )
-        sentiment_error = str(error)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        price_future = executor.submit(
+            _timed_call, fetch_recent_prices, ticker, "6mo"
+        )
+        news_future = executor.submit(_timed_call, fetch_stock_news, ticker)
+        prices, data_fetch_seconds = price_future.result()
+        news_summary, news_seconds = news_future.result()
 
-    data = fetch_nse_data(ticker, period, horizon=horizon)
+    indicators_started = time.perf_counter()
+    data = _add_technical_indicators(prices, ticker)
     if data.empty:
         raise ValueError(
-            f"No usable data was returned for {ticker}. Check the ticker and period."
+            f"No usable recent price data was returned for {ticker}."
         )
+    indicators_seconds = time.perf_counter() - indicators_started
 
-    missing_columns = PRICE_COLUMNS.difference(data.columns)
-    if missing_columns:
+    inference_started = time.perf_counter()
+    forecast = predict_with_overlay(
+        bundle,
+        prices,
+        news_summary,
+        horizon_days=horizon,
+    )
+    metrics = dict(bundle.get("metrics", {}))
+    required_metrics = {
+        "Accuracy",
+        "Precision",
+        "F1 Score",
+        "Always Up Accuracy",
+    }
+    required_metrics.update(
+        {
+            "Naive Persistence Direction Accuracy",
+            "MAE",
+            "MAPE",
+        }
+    )
+    if not required_metrics.issubset(metrics):
         raise ValueError(
-            "Downloaded data is missing columns: "
-            f"{', '.join(sorted(missing_columns))}"
+            "This saved model predates the current dashboard metrics. "
+            "Update the model in Model Maintenance."
         )
-
-    metrics, backtest, signal, feature_importances = train_and_backtest(
-        data,
+    direction = str(forecast["direction"])
+    probability_up = (
+        float(forecast["confidence_pct"])
+        if direction == "UP"
+        else 100 - float(forecast["confidence_pct"])
+    )
+    actual_model_name = type(bundle["model"]).__name__
+    model_comparison = pd.DataFrame(
+        [
+            {
+                "Model": actual_model_name,
+                "Walk-Forward Avg (%)": "—",
+                "Holdout Accuracy (%)": metrics["Accuracy"] * 100,
+                "Edge vs Baseline (%)": (
+                    metrics["Accuracy"] - metrics["Naive Persistence Direction Accuracy"]
+                )
+                * 100,
+                "Latest Signal": direction,
+                "Prob UP (%)": probability_up,
+            },
+            {
+                "Model": "Naive Persistence",
+                "Walk-Forward Avg (%)": "—",
+                "Holdout Accuracy (%)": (
+                    metrics["Naive Persistence Direction Accuracy"] * 100
+                ),
+                "Edge vs Baseline (%)": 0.0,
+                "Latest Signal": "NEUTRAL",
+                "Prob UP (%)": 50.0,
+            },
+        ]
+    )
+    feature_importances = pd.Series(
+        bundle["model"].feature_importances_,
+        index=FEATURE_COLS,
+        name="Importance",
+    ).sort_values()
+    backtest = _build_backtest(
+        bundle,
         initial_capital=initial_capital,
-        model_name=model_name,
         confidence_threshold=confidence_threshold,
     )
-    model_comparison = compare_all_models(
-        data,
-        confidence_threshold=confidence_threshold,
-    )
-    individual_models = model_comparison[
-        model_comparison["Model"].isin(MODEL_NAMES[:-1])
-    ]
-    up_votes = int((individual_models["Latest Signal"] == "UP").sum())
-    down_votes = len(individual_models) - up_votes
-    individual_model_count = len(MODEL_NAMES) - 1
-    if up_votes == individual_model_count:
-        consensus = f"{individual_model_count}/{individual_model_count} models agree on UP"
-    elif down_votes == individual_model_count:
-        consensus = f"{individual_model_count}/{individual_model_count} models agree on DOWN"
-    else:
-        consensus = (
-            f"Split vote: {up_votes}/{individual_model_count} UP, "
-            f"{down_votes}/{individual_model_count} DOWN"
-        )
+    inference_seconds = time.perf_counter() - inference_started
 
-    direction = signal.get("signal")
-    confidence = signal.get("confidence_pct")
-    if (
-        not isinstance(direction, str)
-        or direction not in {"UP", "DOWN"}
-        or not isinstance(confidence, (int, float))
-    ):
-        raise ValueError("The model returned an invalid signal.")
-
+    signal = {
+        "signal": direction,
+        "confidence_pct": float(forecast["confidence_pct"]),
+    }
     (
         current_price,
         daily_change,
@@ -181,12 +268,30 @@ def _run_analysis(
         target_high,
         projected_price,
     ) = _price_projection(data, horizon, direction)
+    sentiment_error = news_summary.get("error")
+    sentiment_score = (
+        None if sentiment_error else float(news_summary.get("avg_score", 0.0))
+    )
+    sentiment_label = (
+        "Unavailable" if sentiment_error else str(news_summary.get("label", "Neutral"))
+    )
+    news_data = pd.DataFrame(
+        news_summary.get("articles", []),
+        columns=["Published", "Headline", "Score", "Sentiment", "Link"],
+    )
+    if sentiment_error:
+        news_data.attrs["error"] = str(sentiment_error)
+    consensus = (
+        f"Pre-trained model: {forecast['signal']} "
+        f"({float(forecast['confidence_pct']):.1f}% tree-vote confidence); "
+        "compared with Naive Persistence."
+    )
     insights = generate_ai_insights(
         ticker=ticker,
         df=data,
         metrics=metrics,
         signal=direction,
-        confidence=float(confidence),
+        confidence=float(forecast["confidence_pct"]),
         sentiment_score=sentiment_score,
         sentiment_label=sentiment_label,
         horizon=horizon,
@@ -194,16 +299,28 @@ def _run_analysis(
         projected_high=target_high,
     )
     insights.append(f"Consensus: {consensus}")
+    insights.append(
+        f"Combined forecast: price-only model {float(forecast['ml_pct_change']):+.2f}%; "
+        f"news adjustment {float(forecast['sentiment_impact']):+.2f} percentage "
+        f"points; final change {float(forecast['adjusted_pct_change']):+.2f}% "
+        f"(₹{float(forecast['adjusted_predicted_price']):,.2f})."
+    )
+    insights.append(
+        f"Holdout forecast MAE: ₹{metrics['MAE']:,.2f}; "
+        f"MAPE: {metrics['MAPE']:.2f}%."
+    )
     return {
         "ticker": ticker,
         "period": period,
         "horizon": horizon,
-        "model_name": model_name,
+        "model_horizon": forecast["model_horizon_days"],
+        "model_name": actual_model_name,
         "confidence_threshold": confidence_threshold,
         "data": data,
         "metrics": metrics,
         "backtest": backtest,
         "signal": signal,
+        "forecast": forecast,
         "feature_importances": feature_importances,
         "model_comparison": model_comparison,
         "consensus": consensus,
@@ -218,6 +335,14 @@ def _run_analysis(
         "target_low": target_low,
         "target_high": target_high,
         "projected_price": projected_price,
+        "trained_at": bundle["trained_at"],
+        "last_price_date": bundle["last_price_date"],
+        "timings": {
+            "data": data_fetch_seconds,
+            "indicators": indicators_seconds,
+            "news": news_seconds,
+            "inference": inference_seconds,
+        },
         "insights": insights,
     }
 
@@ -243,41 +368,66 @@ def _scan_popular_stocks(
     confidence_threshold: float,
     model_name: str,
 ) -> pd.DataFrame:
+    del period, initial_capital, model_name
+    price_results: dict[str, pd.DataFrame] = {}
+    news_results: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=len(TICKERS) * 2) as executor:
+        price_futures = {
+            ticker: executor.submit(fetch_recent_prices, ticker, "6mo")
+            for ticker in TICKERS
+        }
+        news_futures = {
+            ticker: executor.submit(fetch_stock_news, ticker)
+            for ticker in TICKERS
+        }
+        for ticker in TICKERS:
+            try:
+                price_results[ticker] = price_futures[ticker].result()
+            except (YFException, ValueError, OSError, RuntimeError):
+                price_results[ticker] = pd.DataFrame()
+            try:
+                news_results[ticker] = news_futures[ticker].result()
+            except (ValueError, OSError, RuntimeError):
+                news_results[ticker] = {
+                    "avg_score": 0.0,
+                    "label": "Unavailable",
+                    "articles": [],
+                    "error": "News request failed.",
+                }
+
     rows = []
     for ticker in TICKERS:
         try:
-            data = fetch_nse_data(ticker, period, horizon=horizon)
-            if data.empty:
-                raise ValueError("No usable price data.")
-
-            metrics, _, signal, _ = train_and_backtest(
-                data,
-                initial_capital=initial_capital,
-                model_name=model_name,
-                confidence_threshold=confidence_threshold,
+            bundle = load_trained_model(ticker)
+            if bundle is None:
+                raise FileNotFoundError("No pre-trained model is available.")
+            prices = price_results[ticker]
+            forecast = predict_with_overlay(
+                bundle,
+                prices,
+                news_results[ticker],
+                horizon_days=horizon,
             )
-            try:
-                _, sentiment_label, _ = fetch_news_sentiment(ticker)
-            except RuntimeError:
-                sentiment_label = "Unavailable"
-
-            direction = signal.get("signal")
-            confidence = signal.get("confidence_pct")
+            metrics = bundle["metrics"]
+            direction = str(forecast["direction"])
+            confidence = float(forecast["confidence_pct"])
+            probability_up = confidence if direction == "UP" else 100 - confidence
+            sentiment_label = (
+                "Unavailable"
+                if news_results[ticker].get("error")
+                else str(news_results[ticker].get("label", "Neutral"))
+            )
             if (
-                not isinstance(direction, str)
-                or direction not in {"UP", "DOWN"}
-                or not isinstance(confidence, (int, float))
+                forecast["signal"] == "BULLISH"
+                and sentiment_label == "Bullish"
+                and confidence >= confidence_threshold * 100
             ):
-                raise ValueError("The model returned an invalid signal.")
-
-            probability_up = (
-                float(confidence)
-                if direction == "UP"
-                else 100.0 - float(confidence)
-            )
-            if direction == "UP" and sentiment_label == "Bullish":
                 verdict = "STRONG UP"
-            elif direction == "DOWN" and sentiment_label == "Bearish":
+            elif (
+                forecast["signal"] == "BEARISH"
+                and sentiment_label == "Bearish"
+                and confidence >= confidence_threshold * 100
+            ):
                 verdict = "STRONG DOWN"
             else:
                 verdict = "MIXED / WAIT"
@@ -285,7 +435,10 @@ def _scan_popular_stocks(
             rows.append(
                 {
                     "Ticker": ticker,
-                    "Current Price (₹)": round(float(data["Close"].iloc[-1]), 2),
+                    "Current Price (₹)": round(
+                        float(normalize_price_frame(prices, ticker)["Close"].iloc[-1]),
+                        2,
+                    ),
                     "Model Signal": direction,
                     "Prob UP (%)": round(probability_up, 1),
                     "Test Accuracy (%)": round(metrics["Accuracy"] * 100, 1),
@@ -299,9 +452,6 @@ def _scan_popular_stocks(
             )
         except (
             YFException,
-            XGBoostError,
-            LightGBMError,
-            CatBoostError,
             ValueError,
             TypeError,
             KeyError,
@@ -356,6 +506,60 @@ initial_capital = st.sidebar.number_input(
     value=10000,
     step=1000,
 )
+st.sidebar.caption(
+    "Run Analysis uses the saved Random Forest bundle, its 5-day horizon, and a "
+    "cached 6-month price window; period/model selectors do not change inference, "
+    "and this button never trains."
+)
+
+with st.sidebar.expander("⚙️ Model Maintenance (Manual Retrain)"):
+    current_bundle = load_trained_model(ticker)
+    if current_bundle is None:
+        st.write("No pre-trained model is available for this ticker.")
+    else:
+        st.write(f"Trained at: {current_bundle.get('trained_at', 'Unknown')}")
+        st.write(f"Last price date: {current_bundle.get('last_price_date', 'Unknown')}")
+    st.caption(f"Model file: models/{safe_ticker(ticker)}.joblib")
+
+    if st.button("Update Selected Stock Model"):
+        try:
+            updated_bundle = train_stock_model(ticker, period="10y")
+        except (YFException, ValueError, TypeError, OSError, RuntimeError) as error:
+            st.error(f"Model update failed for {ticker}: {error}")
+        else:
+            st.cache_resource.clear()
+            fetch_recent_prices.clear()
+            st.success(
+                f"Updated {ticker} through {updated_bundle['last_price_date']}. "
+                f"Holdout accuracy: {updated_bundle['metrics']['Accuracy']:.1%}."
+            )
+
+    if st.button("Update All 5 Models"):
+        progress = st.progress(0.0)
+        failures = []
+        updated_bundles = []
+        for index, stock_ticker in enumerate(DEFAULT_TICKERS, start=1):
+            try:
+                updated_bundles.append(
+                    train_stock_model(stock_ticker, period="10y")
+                )
+            except (YFException, ValueError, TypeError, OSError, RuntimeError) as error:
+                failures.append(f"{stock_ticker}: {error}")
+            progress.progress(index / len(DEFAULT_TICKERS))
+        st.cache_resource.clear()
+        fetch_recent_prices.clear()
+        if failures:
+            st.error("Some model updates failed:\n\n" + "\n".join(failures))
+        else:
+            st.success(
+                "Updated all 5 models through "
+                f"{min(bundle['last_price_date'] for bundle in updated_bundles)}."
+            )
+    st.caption(
+        "On Streamlit Community Cloud, updates persist for the active "
+        "session/container. To keep them across restarts, run `py train_models.py` "
+        "locally and push the `models/` directory to GitHub."
+    )
 st.sidebar.markdown("---")
 st.sidebar.caption(
     "For educational and backtesting purposes only. Not financial advice."
@@ -366,16 +570,16 @@ st.caption(
     "Explore historical indicators, model performance, and a horizon-based signal."
 )
 
-if "analysis_result" not in st.session_state:
-    st.session_state.analysis_result = None
+if "analysis_results" not in st.session_state:
+    st.session_state["analysis_results"] = None
 if "screener_result" not in st.session_state:
-    st.session_state.screener_result = None
+    st.session_state["screener_result"] = None
 
 if st.button("Run Analysis", type="primary", width="stretch"):
-    st.session_state.analysis_result = None
-    with st.spinner(f"Analyzing {ticker} with {model_name}..."):
+    st.session_state["analysis_results"] = None
+    with st.status("Running analysis...", expanded=False) as analysis_status:
         try:
-            st.session_state.analysis_result = _run_analysis(
+            st.session_state["analysis_results"] = _run_analysis(
                 ticker,
                 period,
                 forecast_horizon,
@@ -383,16 +587,22 @@ if st.button("Run Analysis", type="primary", width="stretch"):
                 confidence_threshold,
                 model_name,
             )
-        except (YFException, XGBoostError, ValueError, TypeError, KeyError, OSError) as error:
-            st.error(f"Could not complete the analysis: {error}")
+        except FileNotFoundError as error:
+            st.error(str(error))
+            analysis_status.update(label="Analysis stopped", state="error")
+        except Exception as e:
+            st.exception(e)
+            analysis_status.update(label="Analysis failed", state="error")
         else:
-            if st.session_state.analysis_result["sentiment_error"]:
+            analysis_status.update(label="Analysis complete", state="complete")
+            if st.session_state["analysis_results"]["sentiment_error"]:
                 st.warning(
                     "News sentiment is unavailable: "
-                    f"{st.session_state.analysis_result['sentiment_error']}"
+                    f"{st.session_state['analysis_results']['sentiment_error']}"
                 )
 
-analysis: dict[str, Any] | None = st.session_state.analysis_result
+analysis: dict[str, Any] | None = st.session_state["analysis_results"]
+render_started = time.perf_counter()
 if analysis is not None:
     metrics = analysis["metrics"]
     signal = analysis["signal"]
@@ -413,6 +623,16 @@ if analysis is not None:
         f"{analysis['confidence_threshold']:.0%} · "
         "Strategy trades include 0.1% costs per position change."
     )
+    st.caption(
+        f"Model trained: {analysis['trained_at']} · "
+        f"Last price date: {analysis['last_price_date']}"
+    )
+    if analysis["horizon"] != analysis["model_horizon"]:
+        st.caption(
+            f"The {analysis['horizon']}-day forecast is geometrically scaled from "
+            f"the saved {analysis['model_horizon']}-day model; holdout metrics "
+            "remain for the saved model horizon."
+        )
     row1 = st.columns(3)
     row1[0].metric(
         "Current Price",
@@ -433,14 +653,18 @@ if analysis is not None:
 
     row2 = st.columns(3)
     row2[0].metric("Test Accuracy", f"{metrics['Accuracy']:.1%}")
-    row2[1].metric(
-        "Strategy Final Value",
-        f"₹{float(backtest['Strategy_Value'].iloc[-1]):,.2f}",
-    )
-    row2[2].metric(
-        "Buy & Hold Final Value",
-        f"₹{float(backtest['BuyHold_Value'].iloc[-1]):,.2f}",
-    )
+    if backtest.empty:
+        row2[1].metric("Strategy Final Value", "Unavailable")
+        row2[2].metric("Buy & Hold Final Value", "Unavailable")
+    else:
+        row2[1].metric(
+            "Strategy Final Value",
+            f"₹{float(backtest['Strategy_Value'].iloc[-1]):,.2f}",
+        )
+        row2[2].metric(
+            "Buy & Hold Final Value",
+            f"₹{float(backtest['BuyHold_Value'].iloc[-1]):,.2f}",
+        )
 
     with st.container(border=True):
         st.markdown("#### AI Summary & Insights")
@@ -482,6 +706,8 @@ else:
 with backtest_tab:
     if analysis is None:
         st.info("Run an analysis to view backtest performance.")
+    elif analysis["backtest"].empty:
+        st.info("Backtest data is unavailable in this saved model bundle.")
     else:
         backtest = analysis["backtest"]
         performance_figure = go.Figure()
@@ -670,12 +896,12 @@ with news_tab:
 
 with screener_tab:
     st.caption(
-        f"Compare popular NSE tickers using {model_name} over the selected "
+        f"Compare popular NSE tickers using saved price models over the selected "
         f"{forecast_horizon}-day horizon."
     )
     if st.button("Scan Popular NSE Stocks", type="primary"):
         with st.spinner("Scanning popular NSE stocks..."):
-            st.session_state.screener_result = _scan_popular_stocks(
+            st.session_state["screener_result"] = _scan_popular_stocks(
                 period,
                 forecast_horizon,
                 float(initial_capital),
@@ -683,7 +909,7 @@ with screener_tab:
                 model_name,
             )
 
-    screener_result = st.session_state.screener_result
+    screener_result = st.session_state["screener_result"]
     if screener_result is None:
         st.info("Select scan to compare the six popular NSE tickers.")
     elif screener_result.empty:
@@ -694,3 +920,12 @@ with screener_tab:
             hide_index=True,
             width="stretch",
         )
+
+if analysis is not None:
+    analysis["timings"]["charting"] = time.perf_counter() - render_started
+    timings = analysis["timings"]
+    st.caption(
+        f"Data: {timings['data']:.2f}s | Indicators: {timings['indicators']:.2f}s | "
+        f"News: {timings['news']:.2f}s | Inference: {timings['inference']:.2f}s | "
+        f"Charting: {timings['charting']:.2f}s"
+    )

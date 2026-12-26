@@ -54,19 +54,26 @@ def generate_ai_insights(
         f"{momentum}."
     )
 
-    relative_strength = float(latest["Rel_Strength"]) * 100
-    if relative_strength > 0:
+    relative_strength_value = latest["Rel_Strength"]
+    if pd.isna(relative_strength_value):
         market_context = (
-            f"The stock outperformed the Nifty 50 by {relative_strength:.2f} "
-            "percentage points in the latest session."
-        )
-    elif relative_strength < 0:
-        market_context = (
-            f"The stock lagged the Nifty 50 by {abs(relative_strength):.2f} "
-            "percentage points in the latest session."
+            "Relative strength versus the Nifty 50 is not included in this "
+            "price-only model analysis."
         )
     else:
-        market_context = "The stock matched the Nifty 50 in the latest session."
+        relative_strength = float(relative_strength_value) * 100
+        if relative_strength > 0:
+            market_context = (
+                f"The stock outperformed the Nifty 50 by {relative_strength:.2f} "
+                "percentage points in the latest session."
+            )
+        elif relative_strength < 0:
+            market_context = (
+                f"The stock lagged the Nifty 50 by {abs(relative_strength):.2f} "
+                "percentage points in the latest session."
+            )
+        else:
+            market_context = "The stock matched the Nifty 50 in the latest session."
     insights.append(market_context)
 
     normalized_sentiment = sentiment_label.title()

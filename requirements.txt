@@ -3,6 +3,7 @@ yfinance
 pandas
 numpy
 scikit-learn
+joblib
 xgboost
 lightgbm
 catboost
@@ -10,3 +11,4 @@ plotly
 nltk
 feedparser
 requests
+vaderSentiment
